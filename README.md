@@ -97,6 +97,8 @@ python win_music_bridge.py --list
 ```
 *(También puedes hacer doble clic en `iniciar_windows.bat`).*
 
+> **Privacidad**: si Windows/Music.app no entrega la portada, el puente la busca en la API pública de iTunes enviando título y artista. Para evitarlo añade `--no-online-art` (funciona igual en Windows y macOS).
+
 > **Cómo funciona en Windows**: Utiliza las APIs nativas de Windows Runtime (SMTC) para comunicarse directamente con Apple Music para Windows (`AppleMusic.exe`), extrayendo portada a resolución completa, estados de reproducción, tiempos de pista y control del botón físico.
 
 ---

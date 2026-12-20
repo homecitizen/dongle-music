@@ -17,6 +17,13 @@ Características en Windows:
 """
 
 import sys
+
+# COM en modo MTA ANTES de importar comtypes/pycaw. Si comtypes inicia COM en modo
+# STA (su valor por defecto), las respuestas asincronas de Windows (SMTC) nunca
+# llegan al bucle de asyncio: el puente se quedaba colgado y el dongle mostraba
+# "esperando musica" para siempre.
+sys.coinit_flags = 0
+
 import os
 import time
 import threading
@@ -71,6 +78,8 @@ BAUD_RATE        = 921600
 POLL_INTERVAL    = 0.35     # segundos entre lecturas de estado
 PROG_INTERVAL    = 0.75     # segundos entre envíos de progreso
 PING_INTERVAL    = 4.0      # segundos entre pings de keepalive
+RESEND_INTERVAL  = 5.0      # reenvío periódico de canción/estado (por si se pierde una línea)
+ONLINE_ART       = True     # buscar portada en la API de iTunes si Windows no la da (--no-online-art)
 RECONNECT_DELAY  = 2.0      # segundos de espera para reconectar
 ARTWORK_SIZE     = 48       # 48x48 píxeles
 
@@ -178,7 +187,7 @@ class ArtworkManager:
         try:
             bg_mesh = extract_bg_mesh(img)
             img_resized = img.convert("RGB").resize((ARTWORK_SIZE, ARTWORK_SIZE), Image.Resampling.LANCZOS)
-            pixels = list(img_resized.getdata())
+            pixels = list(img_resized.get_flattened_data() if hasattr(img_resized, "get_flattened_data") else img_resized.getdata())
 
             lines = []
             for y in range(ARTWORK_SIZE):
@@ -199,6 +208,9 @@ class ArtworkManager:
             return None
 
     def fetch_itunes_artwork(self, title: str, artist: str) -> Image.Image | None:
+        # Envía título y artista a Apple; se desactiva con --no-online-art
+        if not ONLINE_ART:
+            return None
         try:
             q = urllib.parse.quote(f"{artist} {title}".strip())
             url = f"https://itunes.apple.com/search?term={q}&entity=song&limit=1"
@@ -310,6 +322,10 @@ class WindowsMediaWatcher:
             title = sanitize_str(props.title or "")
             artist = sanitize_str(props.artist or "")
             album = sanitize_str(props.album_title or "")
+            # Apple Music para Windows devuelve "Artista — Album" en el campo artista
+            if " — " in artist:
+                artist, alb2 = artist.split(" — ", 1)
+                album = album or alb2
 
             # Posición y duración
             pos, dur = 0, 0
@@ -389,6 +405,8 @@ class DongleMusicWinBridge:
         self._last_state = None
         self._last_track = ("", "", "")
         self._last_vol   = -1
+        self._last_pong  = 0.0
+        self._need_resync = False
         self._loop       = None
 
     def connect(self) -> bool:
@@ -451,8 +469,29 @@ class DongleMusicWinBridge:
             except Exception:
                 self.disconnect()
 
+    def _wait_for_dongle(self, timeout: float = 5.0) -> bool:
+        """Tras abrir el puerto, el dongle tarda un poco en procesar datos: los primeros
+        mensajes se perdían y se quedaba en "esperando música". Esperar a su PONG."""
+        self._last_pong = 0.0
+        t_end = time.monotonic() + timeout
+        while time.monotonic() < t_end and self.running:
+            self.send("PING")
+            time.sleep(0.3)
+            if self._last_pong:
+                print(f"{CLR_GREEN}✔ El dongle responde{CLR_RESET}")
+                return True
+        print(f"{CLR_YELLOW}⚠ El dongle no responde a PING; se enviará igualmente{CLR_RESET}")
+        # Así, cuando por fin conteste, el PONG cuenta como "tras silencio" y se reenvía todo
+        self._last_pong = time.monotonic() - 100
+        return False
+
     def _handle_dongle_command(self, cmd: str):
         if cmd == "PONG":
+            now = time.monotonic()
+            # Si vuelve a contestar tras un silencio largo, el dongle se ha reiniciado
+            if self._last_pong and now - self._last_pong > 1.5 * PING_INTERVAL + 1:
+                self._need_resync = True
+            self._last_pong = now
             return
         if cmd == "CMD:PLAYPAUSE":
             print(f"{CLR_MAGENTA}🔘 Botón Dongle: [Play / Pause]{CLR_RESET}")
@@ -475,6 +514,8 @@ class DongleMusicWinBridge:
                 pass
         elif cmd.startswith("LOG:"):
             print(f"{CLR_YELLOW}[DONGLE] {cmd[4:]}{CLR_RESET}")
+            if "listo" in cmd:          # el dongle acaba de arrancar: reenviarle todo
+                self._need_resync = True
         elif self.verbose:
             print(f"  {CLR_YELLOW}← {cmd}{CLR_RESET}")
 
@@ -520,10 +561,30 @@ class DongleMusicWinBridge:
 
     async def _async_run(self):
         self._loop = asyncio.get_running_loop()
+        self._main_task = asyncio.current_task()
+        try:
+            await self._async_loop()
+        except asyncio.CancelledError:
+            # Ctrl+C: request_stop() cancela esta tarea; se sale sin traza
+            pass
+
+    def request_stop(self):
+        """Pedir la salida limpia (seguro desde el manejador de señales)."""
+        self.running = False
+        loop = getattr(self, "_loop", None)
+        task = getattr(self, "_main_task", None)
+        if loop and task and not task.done():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # el bucle ya estaba cerrado
+
+    async def _async_loop(self):
         await self.media.init()
 
         last_prog_time = 0.0
         last_ping_time = time.monotonic()
+        last_resend_time = time.monotonic()
 
         while self.running:
             if not self.ser or not self.ser.is_open:
@@ -537,9 +598,18 @@ class DongleMusicWinBridge:
 
                 t_read = threading.Thread(target=self._reader_loop, daemon=True)
                 t_read.start()
+                await asyncio.to_thread(self._wait_for_dongle)
 
             t0 = time.monotonic()
             st = await self.media.get_state()
+
+            # 0. Reenvío completo si el dongle se ha reiniciado
+            if self._need_resync:
+                self._need_resync = False
+                print(f"{CLR_YELLOW}↻ Dongle reiniciado: reenviando canción y carátula{CLR_RESET}")
+                self._last_state = None
+                self._last_track = ("", "", "")
+                self._last_vol   = -1
 
             # 1. PING keepalive periódico
             if t0 - last_ping_time >= PING_INTERVAL:
@@ -561,6 +631,12 @@ class DongleMusicWinBridge:
                 else:
                     self.send("TRACK:||")
                     print(f"{CLR_YELLOW}Esperando reproducción en Apple Music / Windows...{CLR_RESET}")
+
+            # 2b. Reenvío periódico de canción y estado (el dongle ignora lo repetido)
+            if st["title"] and t0 - last_resend_time >= RESEND_INTERVAL:
+                last_resend_time = t0
+                self.send(f"TRACK:{st['title']}|{st['artist']}|{st['album']}")
+                self.send(f"STATE:{st['state']}")
 
             # 3. Cambio de estado de reproducción
             if st["state"] != self._last_state:
@@ -594,7 +670,7 @@ class DongleMusicWinBridge:
 
         try:
             asyncio.run(self._async_run())
-        except (KeyboardInterrupt, SystemExit):
+        except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
             pass
         finally:
             self.stop()
@@ -611,7 +687,12 @@ def main():
     parser.add_argument("-b", "--baud", type=int, default=BAUD_RATE, help="Velocidad serial (default: 921600)")
     parser.add_argument("-l", "--list", action="store_true", help="Listar puertos seriales disponibles")
     parser.add_argument("-v", "--verbose", action="store_true", help="Modo detallado")
+    parser.add_argument("--no-online-art", action="store_true",
+                        help="No consultar la API de iTunes (no envía título/artista a Internet)")
     args = parser.parse_args()
+
+    global ONLINE_ART
+    ONLINE_ART = not args.no_online_art
 
     if args.list:
         print("Puertos COM detectados en este equipo:")
@@ -621,8 +702,13 @@ def main():
     bridge = DongleMusicWinBridge(manual_port=args.port, baud=args.baud, verbose=args.verbose)
 
     def sig_handler(sig, frame):
-        bridge.stop()
-        sys.exit(0)
+        # Antes: bridge.stop() + sys.exit(0) dentro del bucle asyncio -> traza fea al
+        # pulsar Ctrl+C. Ahora solo se pide parar; el bucle termina solo y run() limpia.
+        # Un segundo Ctrl+C fuerza la salida inmediata.
+        if not bridge.running:
+            os._exit(0)
+        print(f"\n{CLR_YELLOW}[BRIDGE] Cerrando...{CLR_RESET}")
+        bridge.request_stop()
 
     signal.signal(signal.SIGINT, sig_handler)
     signal.signal(signal.SIGTERM, sig_handler)

@@ -26,6 +26,9 @@ import urllib.request
 import urllib.parse
 import json
 import re
+import tempfile
+import atexit
+import shutil
 
 try:
     import serial
@@ -48,6 +51,8 @@ BAUD_RATE        = 921600
 POLL_INTERVAL    = 0.35     # segundos entre lecturas de estado
 PROG_INTERVAL    = 0.75     # segundos entre envíos de progreso
 PING_INTERVAL    = 4.0      # segundos entre pings de keepalive
+RESEND_INTERVAL  = 5.0      # reenvío periódico de canción/estado (por si se pierde una línea)
+ONLINE_ART       = True     # buscar portada en la API de iTunes si Music.app no la da (--no-online-art)
 RECONNECT_DELAY  = 2.0      # segundos de espera para reconectar
 ARTWORK_SIZE     = 48       # 48x48 píxeles
 
@@ -236,7 +241,7 @@ class ArtworkManager:
 
             # 2. Redimensionar exactamente a 48×48 px con filtro Lanczos
             img_resized = img.convert("RGB").resize((ARTWORK_SIZE, ARTWORK_SIZE), Image.Resampling.LANCZOS)
-            pixels = list(img_resized.getdata())
+            pixels = list(img_resized.get_flattened_data() if hasattr(img_resized, "get_flattened_data") else img_resized.getdata())
 
             # 3. Codificar cada fila en 16-bit BGR para pantalla ST7735
             lines = []
@@ -262,7 +267,11 @@ class ArtworkManager:
 
     def _fetch_image(self, title: str, artist: str) -> Image.Image | None:
         # Fuente 1: Extraer directamente de Music.app sin bloqueo de sandbox
-        tmp_path = "/tmp/dongle_cur_art.bin"
+        # Carpeta temporal privada (permisos 0700): evita el nombre fijo en /tmp
+        if not getattr(self, "_tmp_dir", None):
+            self._tmp_dir = tempfile.mkdtemp(prefix="dongle_music_")
+            atexit.register(shutil.rmtree, self._tmp_dir, True)
+        tmp_path = os.path.join(self._tmp_dir, "cur_art.bin")
         script = f'''
         set d to ""
         tell application "Music"
@@ -305,6 +314,9 @@ class ArtworkManager:
                 pass
 
         # Fuente 2: Buscar en la API oficial de iTunes Search / Apple CDN
+        # (envía título y artista a Apple; se desactiva con --no-online-art)
+        if not ONLINE_ART:
+            return None
         try:
             q = urllib.parse.quote(f"{artist} {title}".strip())
             url = f"https://itunes.apple.com/search?term={q}&entity=song&limit=1"
@@ -363,6 +375,8 @@ class DongleMusicBridge:
         self._last_state = None
         self._last_track = ("", "", "")
         self._last_vol   = -1
+        self._last_pong  = 0.0
+        self._need_resync = False
 
         # Hilos de soporte
         self._t_read = None
@@ -426,8 +440,29 @@ class DongleMusicBridge:
             except Exception:
                 self.disconnect()
 
+    def _wait_for_dongle(self, timeout: float = 5.0) -> bool:
+        """Tras abrir el puerto, el dongle tarda un poco en procesar datos: los primeros
+        mensajes se perdían y se quedaba en "esperando música". Esperar a su PONG."""
+        self._last_pong = 0.0
+        t_end = time.monotonic() + timeout
+        while time.monotonic() < t_end and self.running:
+            self.send("PING")
+            time.sleep(0.3)
+            if self._last_pong:
+                print(f"{CLR_GREEN}✔ El dongle responde{CLR_RESET}")
+                return True
+        print(f"{CLR_YELLOW}⚠ El dongle no responde a PING; se enviará igualmente{CLR_RESET}")
+        # Así, cuando por fin conteste, el PONG cuenta como "tras silencio" y se reenvía todo
+        self._last_pong = time.monotonic() - 100
+        return False
+
     def _handle_dongle_command(self, cmd: str):
         if cmd == "PONG":
+            now = time.monotonic()
+            # Si vuelve a contestar tras un silencio largo, el dongle se ha reiniciado
+            if self._last_pong and now - self._last_pong > 1.5 * PING_INTERVAL + 1:
+                self._need_resync = True
+            self._last_pong = now
             return
         if cmd == "CMD:PLAYPAUSE":
             print(f"{CLR_MAGENTA}🔘 Botón Dongle: [Play / Pause]{CLR_RESET}")
@@ -440,6 +475,8 @@ class DongleMusicBridge:
             music_prev()
         elif cmd.startswith("LOG:"):
             print(f"{CLR_YELLOW}[DONGLE] {cmd[4:]}{CLR_RESET}")
+            if "listo" in cmd:          # el dongle acaba de arrancar: reenviarle todo
+                self._need_resync = True
         elif self.verbose:
             print(f"  {CLR_YELLOW}← {cmd}{CLR_RESET}")
 
@@ -480,9 +517,24 @@ class DongleMusicBridge:
 
     def _music_poller(self):
         last_prog_time = 0.0
+        last_ping_time = time.monotonic()
+        last_resend_time = time.monotonic()
         while self.running:
             t0 = time.monotonic()
             st = get_music_state()
+
+            # 0. Reenvío completo si el dongle se ha reiniciado
+            if self._need_resync:
+                self._need_resync = False
+                print(f"{CLR_YELLOW}↻ Dongle reiniciado: reenviando canción y carátula{CLR_RESET}")
+                self._last_state = None
+                self._last_track = ("", "", "")
+                self._last_vol   = -1
+
+            # PING keepalive periódico (detecta reinicios del dongle)
+            if t0 - last_ping_time >= PING_INTERVAL:
+                last_ping_time = t0
+                self.send("PING")
 
             # 1. Cambio de canción
             t_key = (st["title"], st["artist"], st["album"])
@@ -496,6 +548,12 @@ class DongleMusicBridge:
                 else:
                     self.send("TRACK:||")
                     print(f"{CLR_YELLOW}Esperando reproducción en Apple Music...{CLR_RESET}")
+
+            # 1b. Reenvío periódico de canción y estado (el dongle ignora lo repetido)
+            if st["title"] and t0 - last_resend_time >= RESEND_INTERVAL:
+                last_resend_time = t0
+                self.send(f"TRACK:{st['title']}|{st['artist']}|{st['album']}")
+                self.send(f"STATE:{st['state']}")
 
             # 2. Cambio de estado de reproducción
             if st["state"] != self._last_state:
@@ -540,6 +598,7 @@ class DongleMusicBridge:
                 if not self._t_read or not self._t_read.is_alive():
                     self._t_read = threading.Thread(target=self._reader_loop, daemon=True)
                     self._t_read.start()
+                self._wait_for_dongle()
 
                 if not self._t_poll or not self._t_poll.is_alive():
                     self._t_poll = threading.Thread(target=self._music_poller, daemon=True)
@@ -557,7 +616,12 @@ def main():
     parser.add_argument("-p", "--port", help="Puerto serial manual (ej: /dev/cu.usbmodem1401)")
     parser.add_argument("-l", "--list", action="store_true", help="Listar puertos seriales")
     parser.add_argument("-v", "--verbose", action="store_true", help="Modo detallado")
+    parser.add_argument("--no-online-art", action="store_true",
+                        help="No consultar la API de iTunes (no envía título/artista a Internet)")
     args = parser.parse_args()
+
+    global ONLINE_ART
+    ONLINE_ART = not args.no_online_art
 
     if args.list:
         print("Puertos seriales detectados en tu Mac:")
